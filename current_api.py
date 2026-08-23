@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from typing import Any
 
@@ -27,6 +28,15 @@ def _safe_json(response: requests.Response) -> dict[str, Any]:
         return {"success": False, "error": {"info": "Empty API response"}}
 
     return data
+
+
+def _is_positive_finite(value: Any) -> bool:
+    """Check value is a finite, strictly positive number (rejects NaN/inf/<=0)."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(number) and number > 0
 
 
 def _is_access_or_plan_error(payload: dict[str, Any]) -> bool:
@@ -101,19 +111,18 @@ def _fallback_convert_via_live(
 
     usd_from = quotes.get(usd_from_key)
     usd_to = quotes.get(usd_to_key)
-    if usd_from is None or usd_to is None:
+    if not _is_positive_finite(usd_from) or not _is_positive_finite(usd_to):
         return {
             "success": False,
             "error": {
-                "info": f"Missing quotes for {from_currency} or {to_currency} in /live"
+                "info": f"Missing or invalid quote for {from_currency} or {to_currency} in /live"
             },
         }
 
-    try:
-        rate = float(usd_to) / float(usd_from)
-        result = amount * rate
-    except (TypeError, ValueError, ZeroDivisionError) as exc:
-        return {"success": False, "error": {"info": f"Failed to compute fallback rate: {exc}"}}
+    rate = float(usd_to) / float(usd_from)
+    result = amount * rate
+    if not _is_positive_finite(rate) or not math.isfinite(result):
+        return {"success": False, "error": {"info": "Computed non-finite fallback rate/result"}}
 
     return {
         "success": True,
@@ -138,6 +147,9 @@ def convert_currency(amount: float, from_currency: str, to_currency: str) -> dic
     if not from_code or not to_code:
         return {"success": False, "error": {"info": "from_currency/to_currency must be non-empty"}}
 
+    if not math.isfinite(amount):
+        return {"success": False, "error": {"info": "amount must be a finite number"}}
+
     params = {
         "access_key": API_KEY,
         "from": from_code,
@@ -158,14 +170,15 @@ def convert_currency(amount: float, from_currency: str, to_currency: str) -> dic
         payload = {"success": False, "error": {"info": f"Network error: {exc}"}}
 
     if payload.get("success", False):
-        quote = payload.get("info", {}).get("quote")
+        info = payload.get("info")
+        quote = info.get("quote") if isinstance(info, dict) else None
         result = payload.get("result")
-        if quote is None or result is None:
-            return {"success": False, "error": {"info": "Empty /convert response fields"}}
+        if not _is_positive_finite(quote) or not isinstance(result, (int, float)) or not math.isfinite(float(result)):
+            return {"success": False, "error": {"info": "Missing or invalid quote/result in /convert response"}}
         return {
             "success": True,
-            "result": result,
-            "rate": quote,
+            "result": float(result),
+            "rate": float(quote),
             "from_currency": from_code,
             "to_currency": to_code,
             "source": "convert",

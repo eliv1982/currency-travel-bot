@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
+import threading
 from datetime import datetime
 from typing import Any
 
@@ -14,14 +16,13 @@ from telebot import types
 from countries import get_currency_by_country
 from current_api import convert_currency
 from database import (
-    add_expense,
+    confirm_expense,
     create_trip,
     get_active_trip,
     get_trip_expenses,
     get_user_trips,
     init_db,
     set_active_trip,
-    update_trip_balances,
     update_trip_rate,
 )
 
@@ -36,6 +37,13 @@ if not TOKEN:
 
 # Key: Telegram user_id. Value: dialog state + temporary data.
 user_states: dict[int, dict[str, Any]] = {}
+
+# TeleBot dispatches updates from a thread pool by default, so two callbacks
+# for the same user (a genuine retry after a failed Telegram send, or two
+# near-simultaneous taps of the same button) can run concurrently. All reads
+# and mutations of user_states go through this lock so "check the state,
+# then act on it" is one atomic step instead of a race.
+_user_states_lock = threading.RLock()
 
 # State names for simple step-by-step scenarios.
 STATE_WAIT_HOME_COUNTRY = "wait_home_country"
@@ -70,14 +78,22 @@ def format_money(value: float, currency: str) -> str:
 
 
 def safe_parse_number(text: str) -> float | None:
-    """Parse float from user text safely (supports comma decimal separator)."""
+    """Parse float from user text safely (supports comma decimal separator).
+
+    Rejects non-finite results (NaN, inf, -inf): Python's float() accepts
+    strings like "nan"/"inf" as valid numbers, which must not reach money
+    calculations or persistence.
+    """
     if not text:
         return None
     cleaned = text.strip().replace(" ", "").replace(",", ".")
     try:
-        return float(cleaned)
+        value = float(cleaned)
     except ValueError:
         return None
+    if not math.isfinite(value):
+        return None
+    return value
 
 
 def format_datetime(value: str) -> str:
@@ -94,30 +110,46 @@ def format_datetime(value: str) -> str:
 
 def set_state(user_id: int, state: str, **data: Any) -> None:
     """Set/update state for user."""
-    user_states[user_id] = {"state": state, "data": data}
+    with _user_states_lock:
+        user_states[user_id] = {"state": state, "data": data}
 
 
 def clear_state(user_id: int) -> None:
     """Clear dialog state for user."""
-    user_states.pop(user_id, None)
+    with _user_states_lock:
+        user_states.pop(user_id, None)
 
 
 def get_state(user_id: int) -> tuple[str | None, dict[str, Any]]:
     """Get user state and data payload."""
-    payload = user_states.get(user_id, {})
-    return payload.get("state"), payload.get("data", {})
+    with _user_states_lock:
+        payload = user_states.get(user_id, {})
+        return payload.get("state"), payload.get("data", {})
+
+
+def claim_expense_draft(user_id: int) -> dict[str, Any] | None:
+    """
+    Atomically check that user_id has an expense draft awaiting confirmation
+    and remove it in the same locked step, so it can be used at most once.
+
+    This makes expense confirmation one-shot: whichever caller sees the
+    draft first -- a genuine retry after a Telegram send failure that
+    followed a successful DB commit, or a second thread handling a
+    near-simultaneous duplicate tap of the same button -- consumes it.
+    Every other caller sees no draft and must treat the confirmation as
+    stale/expired instead of being able to call database.confirm_expense()
+    again for the same draft.
+    """
+    with _user_states_lock:
+        payload = user_states.get(user_id)
+        if not payload or payload.get("state") != STATE_WAIT_EXPENSE_CONFIRM:
+            return None
+        del user_states[user_id]
+        return payload.get("data", {})
 
 
 def show_main_menu(chat_id: int, text: str = "Выберите действие 👇") -> None:
     bot.send_message(chat_id, text, reply_markup=get_main_menu_keyboard())
-
-
-def get_user_trip_by_id(user_id: int, trip_id: int) -> dict[str, Any] | None:
-    """Find one trip by id inside user's trips."""
-    for trip in get_user_trips(user_id):
-        if int(trip["id"]) == int(trip_id):
-            return trip
-    return None
 
 
 def start_newtrip_flow(chat_id: int, user_id: int) -> None:
@@ -151,7 +183,7 @@ def send_history(chat_id: int, user_id: int) -> None:
         show_main_menu(chat_id, "🌍 Сейчас нет активной поездки.\nСначала создайте новую поездку.")
         return
 
-    expenses = get_trip_expenses(trip["id"])
+    expenses = get_trip_expenses(user_id, trip["id"])
     if not expenses:
         show_main_menu(chat_id, "🧾 Расходов пока нет.\nОтправьте сумму числом, и я предложу сохранить расход.")
         return
@@ -281,43 +313,56 @@ def handle_callbacks(call: types.CallbackQuery) -> None:
             else:
                 bot.send_message(chat_id, "⚠️ Не удалось переключить поездку.\nПроверьте, что она принадлежит вам.")
         elif data == "expense_confirm":
-            state, state_data = get_state(user_id)
-            if state != STATE_WAIT_EXPENSE_CONFIRM:
-                bot.send_message(chat_id, "⚠️ Подтверждение устарело.\nОтправьте сумму заново.")
+            # claim_expense_draft() atomically checks-and-removes the draft.
+            # Only the caller that wins the claim may write to the DB, so a
+            # duplicate tap, a retry after a failed Telegram send, or two
+            # near-simultaneous callbacks can never confirm the same draft
+            # twice -- every loser simply sees no draft.
+            claimed_data = claim_expense_draft(user_id)
+            if claimed_data is None:
+                bot.send_message(chat_id, "⚠️ Подтверждение устарело или уже обработано.\nОтправьте сумму заново.")
                 return
 
-            trip_id = state_data.get("trip_id")
+            trip_id = claimed_data.get("trip_id")
             if trip_id is None:
-                clear_state(user_id)
                 bot.send_message(chat_id, "⚠️ Не удалось определить поездку для расхода.\nОтправьте сумму заново.")
                 return
 
-            trip = get_user_trip_by_id(user_id, int(trip_id))
-            if not trip:
-                clear_state(user_id)
+            amount_destination = float(claimed_data["amount_destination"])
+
+            try:
+                result = confirm_expense(
+                    user_id=user_id,
+                    trip_id=int(trip_id),
+                    amount_destination=amount_destination,
+                )
+            except Exception:
+                # The draft was already claimed (removed) above, and
+                # database.confirm_expense() rolls back its own transaction
+                # before re-raising on any error. Deliberately do NOT
+                # restore the draft here: the user just re-enters the
+                # amount instead of risking a retry against a commit whose
+                # outcome this call site cannot re-verify.
+                logger.exception(
+                    "DB error while saving expense | user_id=%s trip_id=%s", user_id, trip_id
+                )
+                bot.send_message(chat_id, "⚠️ Не удалось сохранить расход.\nПопробуйте еще раз чуть позже.")
+                return
+
+            if not result.get("success"):
                 show_main_menu(chat_id, "⚠️ Поездка для этого расхода не найдена.")
                 return
 
-            amount_destination = float(state_data["amount_destination"])
-            amount_home = float(state_data["amount_home"])
-            new_balance_home = float(state_data["new_balance_home"])
-            new_balance_destination = float(state_data["new_balance_destination"])
+            logger.info(
+                "Expense confirmed | user_id=%s trip_id=%s amount_dest=%.2f amount_home=%.2f",
+                user_id,
+                trip_id,
+                result["amount_destination"],
+                result["amount_home"],
+            )
 
-            try:
-                add_expense(trip["id"], amount_destination, amount_home)
-                update_trip_balances(trip["id"], new_balance_home, new_balance_destination)
-                logger.info(
-                    "Expense confirmed | user_id=%s trip_id=%s amount_dest=%.2f amount_home=%.2f",
-                    user_id,
-                    trip["id"],
-                    amount_destination,
-                    amount_home,
-                )
-            except Exception:
-                logger.exception("DB error while saving expense | user_id=%s trip_id=%s", user_id, trip["id"])
-                bot.send_message(chat_id, "⚠️ Не удалось сохранить расход.\nПопробуйте еще раз чуть позже.")
-                clear_state(user_id)
-                return
+            new_balance_home = result["balance_home"]
+            new_balance_destination = result["balance_destination"]
 
             warning = ""
             if new_balance_home < 0 or new_balance_destination < 0:
@@ -326,10 +371,9 @@ def handle_callbacks(call: types.CallbackQuery) -> None:
             bot.send_message(
                 chat_id,
                 "✅ Расход учтен.\n"
-                f"Новый остаток: {format_money(new_balance_destination, trip['destination_currency'])} "
-                f"и {format_money(new_balance_home, trip['home_currency'])}{warning}",
+                f"Новый остаток: {format_money(new_balance_destination, result['destination_currency'])} "
+                f"и {format_money(new_balance_home, result['home_currency'])}{warning}",
             )
-            clear_state(user_id)
         elif data == "expense_cancel":
             clear_state(user_id)
             bot.send_message(chat_id, "👌 Расход отменен.")
@@ -392,9 +436,9 @@ def handle_text(message: types.Message) -> None:
         if rate_payload.get("success"):
             rate = float(rate_payload["rate"])
             source = str(rate_payload.get("source", ""))
-            source_text = "exchangerate.host"
+            source_text = "Currencylayer"
             if source == "fallback_live":
-                source_text = "exchangerate.host (резервный расчет)"
+                source_text = "Currencylayer (резервный расчет через USD)"
 
             logger.info(
                 "Rate fetched | user_id=%s %s->%s rate=%.6f source=%s",
@@ -519,7 +563,7 @@ def handle_text(message: types.Message) -> None:
             bot.send_message(chat_id, "⚠️ Нужен положительный числовой курс.\nПопробуйте еще раз.")
             return
 
-        ok = update_trip_rate(trip["id"], new_rate)
+        ok = update_trip_rate(trip["id"], user_id, new_rate)
         clear_state(user_id)
         if not ok:
             bot.send_message(chat_id, "⚠️ Не удалось обновить курс.\nПопробуйте позже.")
@@ -537,8 +581,8 @@ def handle_text(message: types.Message) -> None:
         bot.send_message(chat_id, "🙂 Не совсем понял сообщение.\nВыберите действие в меню или отправьте сумму расхода числом.")
         return
 
-    if value < 0:
-        bot.send_message(chat_id, "⚠️ Расход не может быть отрицательным.\nВведите число больше или равно 0.")
+    if value <= 0:
+        bot.send_message(chat_id, "⚠️ Расход должен быть числом больше 0.\nВведите положительную сумму.")
         return
 
     trip = get_active_trip(user_id)
@@ -551,19 +595,17 @@ def handle_text(message: types.Message) -> None:
         bot.send_message(chat_id, "⚠️ Текущий курс поездки некорректный.\nИспользуйте /setrate для обновления.")
         return
 
+    # amount_home here is a preview only (computed from the rate at draft time).
+    # The actual confirmation recomputes it from the trip's live rate/balances,
+    # so a stale draft can never desync from what gets persisted.
     amount_destination = value
     amount_home = amount_destination / rate
-    new_balance_destination = float(trip["balance_destination"]) - amount_destination
-    new_balance_home = float(trip["balance_home"]) - amount_home
 
     set_state(
         user_id,
         STATE_WAIT_EXPENSE_CONFIRM,
         trip_id=trip["id"],
         amount_destination=amount_destination,
-        amount_home=amount_home,
-        new_balance_destination=new_balance_destination,
-        new_balance_home=new_balance_home,
     )
 
     kb = types.InlineKeyboardMarkup(row_width=2)
